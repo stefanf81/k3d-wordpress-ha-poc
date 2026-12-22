@@ -16,8 +16,8 @@ scanner practice on your own machine. It is **not** a production design; see
 make up          # or ./start.sh
 ```
 
-Then open <http://localhost:8080>. The admin area is at
-<http://localhost:8080/wp-admin/>:
+Then open <http://localhost:8090>. The admin area is at
+<http://localhost:8090/wp-admin/>:
 
 ```text
 Username: admin
@@ -72,14 +72,17 @@ current context points elsewhere.
 
 `./start.sh` makes the lab's context current, so plain `kubectl` commands
 reach the lab, and remembers the context you had before. `./stop.sh` switches
-back to it, unless you have chosen another context in the meantime.
+back to it, unless you have chosen another context in the meantime. If that
+context belonged to another k3d lab that is gone by then, such as the
+[Debug Pods Dojo](https://github.com/stefanf81/Debug-Pods-Dojo), `./stop.sh`
+goes back to the one that lab had saved.
 `./reset.sh` and the migration script keep the remembered context, because
 they recreate the cluster straight away.
 
 ## Architecture
 
 ```text
-                    http://localhost:8080 (127.0.0.1 only)
+                    http://localhost:8090 (127.0.0.1 only)
                                   |
                            k3d load balancer
                                   |
@@ -160,7 +163,7 @@ previous revision keep the config they started with until they are replaced.
 
 | What | Where |
 | ---- | ----- |
-| Site URL, title, admin user/email, timezone, WordPress core version | `k8s/bootstrap/site.env` |
+| Site URL, title, admin user/email, timezone, WordPress core and theme version | `k8s/bootstrap/site.env` |
 | Plugins and pinned versions | `k8s/bootstrap/plugins.txt` |
 | Extra WP-CLI settings (run last, every reconcile) | `k8s/bootstrap/after-install.sh` |
 | Plugin configuration | `k8s/bootstrap/configure-plugins.php` |
@@ -221,10 +224,24 @@ data is kept. `./start.sh` warns when an existing cluster runs another k3s
 image, and stops when it publishes the site on another port, because
 WordPress would redirect every request to the unpublished one.
 
-### WordPress core version
+The site uses port 8090 so the lab can run next to the Debug Pods Dojo, which
+uses 8080 and the same k3s release (bump both together). Together they run
+seven k3s nodes, which need more inotify instances than the Docker VM's
+default of 128. If a cluster fails to start with `too many open files`, raise
+the limit; it is reset when the VM restarts:
 
-`WORDPRESS_CORE_VERSION` in `k8s/bootstrap/site.env` is `latest` or an exact
-version. To reproduce a particular release:
+```bash
+docker run --rm --privileged --pid=host alpine nsenter -t 1 -m -u -n -i \
+  sysctl -w fs.inotify.max_user_instances=1024
+```
+
+### WordPress core and theme version
+
+`WORDPRESS_CORE_VERSION` and `THEME_VERSION` (Twenty Twenty-Five) in
+`k8s/bootstrap/site.env` are an exact version, or `latest` to update on every
+bootstrap. Both are pinned by default, like the plugins, so runs are
+reproducible. An existing site is moved to the pinned version, also when that
+is a downgrade. To reproduce another core release:
 
 ```text
 WORDPRESS_CORE_VERSION=7.0.2
@@ -458,8 +475,8 @@ and the backup's location is printed if any later step fails.
 ## Health checks
 
 **WordPress** readiness uses `/healthz.php` rather than `/`. The public URL is
-`http://localhost:8080` while pods listen on port 80, so probing `/` can trigger
-WordPress's canonical redirect to port 8080. The endpoint checks that
+`http://localhost:8090` while pods listen on port 80, so probing `/` can trigger
+WordPress's canonical redirect to port 8090. The endpoint checks that
 PHP/Apache execute the request, MariaDB accepts a connection and the
 `wp_options` table exists. On a fresh database it returns 503 until the
 bootstrap creates the schema, which is why `./start.sh` runs the bootstrap
@@ -537,7 +554,7 @@ docker buildx imagetools inspect wordpress:php8.5-apache | sed -n 's/^Digest: */
 
 ## Security posture
 
-- The site (`127.0.0.1:8080`) and the Kubernetes API are bound to localhost.
+- The site (`127.0.0.1:8090`) and the Kubernetes API are bound to localhost.
   The lab ships known credentials, debug settings and deliberately old plugin
   versions, so it must not be reachable from your network. `./start.sh` warns,
   and `./verify.sh` fails, if an existing cluster still publishes the site or
@@ -573,12 +590,13 @@ make test-ingress-ha  # delete a Traefik pod while requesting the site
 Featured images are compared separately and may only grow, because a repeated
 bootstrap fills in any whose download failed before.
 
-The failover tests request `http://localhost:8080` once a second while the pod
+The failover tests request `http://localhost:8090` once a second while the pod
 is replaced. They fail if any request doesn't get a 2xx/3xx answer, then wait
 for the three replicas to recover and show the new placement. Allow a few
 failed requests with `MAX_FAILED_REQUESTS=2 ./test-ha.sh`.
 
-GitHub Actions (`.github/workflows/ci.yaml`) runs `lint.sh`, then a smoke test
+GitHub Actions (`.github/workflows/ci.yaml`) runs on pull requests, pushes to
+`main` and nightly. It runs `lint.sh`, then a smoke test
 that creates the lab on a fresh runner and runs `verify.sh`, `check.sh`,
 `test-ha.sh` and `test-ingress-ha.sh`. It installs k3d as a checksum-verified
 binary and raises the runner's inotify limits, which four k3s nodes on one
@@ -590,7 +608,7 @@ To delete a pod by hand:
 kubectl delete pod -n wordpress-poc \
   "$(kubectl get pods -n wordpress-poc -l app=wordpress -o jsonpath='{.items[0].metadata.name}')"
 
-curl -I http://localhost:8080
+curl -I http://localhost:8090
 ```
 
 The Service still has the other two WordPress endpoints.
@@ -711,8 +729,11 @@ application images for plugin/theme code, TLS and stricter egress controls.
   `./data/mariadb`**: the lab came from a revision that used `./data/mariadb`;
   see
   [Migrate an existing bind-mounted database](#migrate-an-existing-bind-mounted-database).
+- **`./start.sh` says the host port is already in use**: stop the program that
+  uses it, or change the port of `SITE_URL` in `k8s/bootstrap/site.env`.
 - **`./start.sh` says the cluster publishes the site on another port**:
-  `SITE_URL` in `k8s/bootstrap/site.env` changed; run
+  `SITE_URL` in `k8s/bootstrap/site.env` changed (its default port moved from
+  8080 to 8090); run
   `./stop.sh && ./start.sh`.
 - **`./reconfigure.sh` says `k8s/secrets/` changed**: run `./start.sh`, which
   applies the new credentials to MariaDB and the replicas first.

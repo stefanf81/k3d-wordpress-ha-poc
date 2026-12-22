@@ -35,7 +35,7 @@
   case "$SITE_PORT" in
     '' | *[!0-9]*)
       echo "ERROR: SITE_URL in k8s/bootstrap/site.env has no valid port: $SITE_URL" >&2
-      echo "       Use the form http://localhost:8080" >&2
+      echo "       Use the form http://localhost:8090" >&2
       exit 1
       ;;
   esac
@@ -78,6 +78,11 @@ require_commands() {
     command -v "$cmd" >/dev/null 2>&1 ||
       die "'$cmd' is required but was not found in PATH."
   done
+}
+
+# Without this check a stopped Docker looks like a cluster that doesn't exist.
+require_docker() {
+  docker info >/dev/null 2>&1 || die "Docker is not running."
 }
 
 cluster_exists() {
@@ -219,8 +224,9 @@ create_cluster() {
 
 # Starts the cluster if any of its containers is stopped (after a Docker
 # restart or "k3d cluster stop"), retrying once from a clean stop when a node
-# fails to come back, then merges its kubeconfig and waits for the API. After a restart k3d sometimes reports the load balancer
-# as restarting and never ready, or returns while k3s agents still
+# fails to come back, then merges its kubeconfig (without switching to it) and
+# waits for the API. After a restart k3d sometimes reports the load balancer as
+# restarting and never ready, or returns while k3s agents still
 # crash-loop; the same cluster starts fine a moment later. A cluster whose
 # containers all run is left alone.
 start_existing_cluster() {
@@ -237,7 +243,8 @@ start_existing_cluster() {
       echo "Starting the k3d cluster again (attempt $attempt of $attempts)..."
     done
   fi
-  k3d kubeconfig merge "$CLUSTER_NAME" --kubeconfig-merge-default >/dev/null
+  k3d kubeconfig merge "$CLUSTER_NAME" --kubeconfig-merge-default \
+    --kubeconfig-switch-context=false >/dev/null
   echo "Waiting for the Kubernetes API..."
   for _ in $(seq 1 60); do
     kubectl get --raw=/readyz >/dev/null 2>&1 && return 0
@@ -270,7 +277,7 @@ wordpress_mount_on_agent() {
   container_mount "k3d-${CLUSTER_NAME}-agent-$1" /var/lib/wordpress-shared
 }
 
-# The load balancer's published site bindings, e.g. 127.0.0.1:8080.
+# The load balancer's published site bindings, e.g. 127.0.0.1:8090.
 published_site_bindings() {
   docker port "k3d-${CLUSTER_NAME}-serverlb" 80/tcp 2>/dev/null || true
 }
@@ -301,6 +308,15 @@ kept):
   ./stop.sh && ./start.sh
 EOF
   exit 1
+}
+
+# Fails if another program listens on SITE_PORT. k3d would only report that
+# after creating the nodes, and the create would be retried for nothing.
+require_site_port_free() {
+  grep -q ":${SITE_PORT}\$" <<<"$(published_site_bindings)" && return 0
+  (exec 3<>"/dev/tcp/127.0.0.1/$SITE_PORT") 2>/dev/null || return 0
+  die "host port $SITE_PORT is already in use. Stop the program using it, or change
+the port of SITE_URL in k8s/bootstrap/site.env."
 }
 
 # Runs one SQL statement inside the MariaDB pod as the WordPress user and
@@ -374,8 +390,10 @@ wait_for_job() {
 # would otherwise create the new Secrets and use, say, a new database
 # password before MariaDB has been restarted with it.
 require_secrets_applied() {
-  local secret
-  for secret in $(kubectl apply -k "$ROOT_DIR/k8s/secrets" --dry-run=client -o name); do
+  local secret secrets
+  secrets="$(kubectl apply -k "$ROOT_DIR/k8s/secrets" --dry-run=client -o name)" ||
+    die "could not compare k8s/secrets/ with the cluster. Is it running? Run ./start.sh."
+  for secret in $secrets; do
     kubectl get -n "$NS" "$secret" >/dev/null 2>&1 ||
       die "k8s/secrets/ changed since the last ./start.sh. Run ./start.sh to apply it."
   done
@@ -469,13 +487,26 @@ context_exists() {
 
 # Saves the current context unless it is the lab's own (a re-run of
 # start.sh must not overwrite the context saved the first time) or empty.
+# If the current context is another k3d lab that keeps such a file (the Debug
+# Pods Dojo does), the contexts saved there follow it, one per line: that lab
+# may be deleted first, and its context would then be a dead end.
 remember_previous_context() {
-  local current file
+  local current file other saved
   current="$(command kubectl config current-context 2>/dev/null || true)"
   [ -n "$current" ] && [ "$current" != "$KUBE_CONTEXT" ] || return 0
   file="$(context_state_file)"
+  saved="$current"
+  case "$current" in
+    k3d-*)
+      for other in "${file%/*/*}"/*/"${current#k3d-}.previous-context"; do
+        if [ -f "$other" ]; then
+          saved="$saved"$'\n'"$(grep -vxF -- "$KUBE_CONTEXT" "$other" || true)"
+        fi
+      done
+      ;;
+  esac
   mkdir -p "$(dirname "$file")" 2>/dev/null || return 0
-  printf '%s\n' "$current" >"$file" 2>/dev/null || true
+  { printf '%s\n' "$saved" >"$file"; } 2>/dev/null || true
 }
 
 # Succeeds if the lab's context is the current kubectl context, or none is
@@ -488,21 +519,26 @@ lab_context_is_current() {
   [ -z "$current" ] || [ "$current" = "$KUBE_CONTEXT" ]
 }
 
-# Switches back to the saved context if $1 is "yes", i.e. the lab's context
-# was still current before the cluster was deleted. Otherwise another context
-# was chosen after start.sh, and it is left alone.
+# Switches back to the first saved context that still exists if $1 is "yes",
+# i.e. the lab's context was still current before the cluster was deleted.
+# Otherwise another context was chosen after start.sh, and it is left alone.
 restore_previous_context() {
-  local file previous
+  local file candidate previous=""
   command -v kubectl >/dev/null 2>&1 || return 0
   file="$(context_state_file)"
   [ -f "$file" ] || return 0
-  previous="$(head -n 1 "$file" 2>/dev/null || true)"
-  if [ -z "$previous" ] || [ "${1:-}" != yes ]; then
+  if [ "${1:-}" != yes ]; then
     rm -f "$file"
     return 0
   fi
-  if ! context_exists "$previous"; then
-    echo "Previous kubectl context '$previous' no longer exists; leaving the current context unchanged." >&2
+  while IFS= read -r candidate; do
+    if [ -n "$candidate" ] && context_exists "$candidate"; then
+      previous="$candidate"
+      break
+    fi
+  done <"$file"
+  if [ -z "$previous" ]; then
+    echo "Previous kubectl context '$(head -n 1 "$file")' no longer exists; leaving the current context unchanged." >&2
     rm -f "$file"
     return 0
   fi
@@ -513,4 +549,16 @@ restore_previous_context() {
   else
     echo "Could not switch back to '$previous'; run: kubectl config use-context $previous" >&2
   fi
+}
+
+# Deletes the cluster and switches back to the context from before start.sh.
+# Scripts that recreate the cluster straight away need this too: k3d makes an
+# arbitrary remaining context current, and start.sh would save that one.
+delete_cluster() {
+  local was_current=no
+  if lab_context_is_current; then
+    was_current=yes
+  fi
+  k3d cluster delete "$CLUSTER_NAME"
+  restore_previous_context "$was_current"
 }
