@@ -120,7 +120,10 @@ if have kubectl; then
 
   if have kubeconform; then
     # HelmChartConfig is a k3s CRD with no published schema.
-    kubeconform -strict -summary -skip HelmChartConfig "$rendered" || failed=1
+    # Validate against the Kubernetes version that K3S_IMAGE runs.
+    kube_version="$(sed -nE 's/^[^:]*:v([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' <<<"$k3s_default")"
+    kubeconform -strict -summary -skip HelmChartConfig \
+      -kubernetes-version "${KUBERNETES_VERSION:-${kube_version:-master}}" "$rendered" || failed=1
   fi
 fi
 

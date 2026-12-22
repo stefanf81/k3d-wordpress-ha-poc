@@ -1,18 +1,23 @@
 name: CI
 
-# Pushes to main and pull requests, so a PR branch isn't tested twice.
+# Pushes to main and pull requests, so a PR branch isn't tested twice. The
+# nightly run catches breakage from outside the repository (wordpress.org,
+# registries, the runner image).
 on:
   push:
     branches:
       - main
   pull_request:
   workflow_dispatch:
+  schedule:
+    - cron: "43 2 * * *"
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # Per event type, so a push does not cancel the nightly run or vice versa.
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:

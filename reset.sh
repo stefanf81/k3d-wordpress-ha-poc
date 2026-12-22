@@ -6,7 +6,10 @@ set -euo pipefail
 # shellcheck source=lib.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 
-require_commands docker k3d
+require_commands docker k3d kubectl curl
+require_docker
+# start.sh needs the port; find out before anything is deleted.
+require_site_port_free
 
 # Older revisions kept their data in ./data as host bind mounts. Those files
 # are owned by uid 33 and root. On Docker Desktop for macOS the host user can
@@ -30,7 +33,7 @@ remove_data_dir() {
 
 echo "Deleting the k3d cluster..."
 if cluster_exists; then
-  k3d cluster delete "$CLUSTER_NAME"
+  delete_cluster
 fi
 
 echo "Deleting WordPress shared files..."

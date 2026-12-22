@@ -100,7 +100,7 @@ spec:
             periodSeconds: 3
             failureThreshold: 60
           # /healthz.php checks PHP, the database connection and the WordPress
-          # schema without triggering WordPress's canonical redirect to :8080.
+          # schema without triggering WordPress's canonical redirect to :8090.
           readinessProbe:
             httpGet:
               path: /healthz.php

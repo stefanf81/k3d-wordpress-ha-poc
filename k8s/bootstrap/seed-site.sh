@@ -228,7 +228,13 @@ wp option update blogdescription "Cloud, DevOps and security engineering for gro
 wp option update posts_per_page 6 >/dev/null
 
 log "Installing and activating Twenty Twenty-Five"
-if wp theme is-installed twentytwentyfive >/dev/null 2>&1; then
+theme_version="$(printf '%s' "${THEME_VERSION:-latest}" | tr -d '\r')"
+installed_theme="$(wp theme get twentytwentyfive --field=version 2>/dev/null || true)"
+if [ "$theme_version" != latest ]; then
+  if [ "$installed_theme" != "$theme_version" ]; then
+    wpf theme install twentytwentyfive --version="$theme_version" --force >/dev/null
+  fi
+elif [ -n "$installed_theme" ]; then
   wpf theme update twentytwentyfive >/dev/null 2>&1 || true
 else
   wpf theme install twentytwentyfive >/dev/null

@@ -6,7 +6,7 @@ set -euo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 
 require_commands docker k3d kubectl curl
-docker info >/dev/null 2>&1 || die "Docker is not running."
+require_docker
 require_cgroup_v2_for_k3s
 
 # k3d expands these inside k3d.yaml.
@@ -114,6 +114,8 @@ EOF
   echo "Reusing existing k3d cluster '$CLUSTER_NAME'."
   command kubectl config use-context "$KUBE_CONTEXT" >/dev/null
 else
+  require_site_port_free
+
   # A database from an older revision that bind-mounted ./data/mariadb. A new
   # volume would start an empty site on top of the old WordPress files, and
   # the old database would no longer be reachable from any cluster.

@@ -13,7 +13,7 @@ set -euo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 
 require_commands docker k3d kubectl curl
-docker info >/dev/null 2>&1 || die "Docker is not running."
+require_docker
 require_cgroup_v2_for_k3s
 
 DB_NAME="$(sed -n 's/^WORDPRESS_DB_NAME=//p' "$ROOT_DIR/k8s/secrets/database.env" | tr -d '\r')"
@@ -50,6 +50,8 @@ if docker volume inspect "$MARIADB_DATA_VOLUME" >/dev/null 2>&1; then
   die "Target Docker volume '$MARIADB_DATA_VOLUME' already exists; refusing to overwrite it.
 Use a different MARIADB_DATA_VOLUME name or remove the unused volume first."
 fi
+# Before the old cluster is deleted, not after.
+require_site_port_free
 for script in start.sh reconfigure.sh verify.sh; do
   [ -f "$ROOT_DIR/$script" ] || die "$script is missing; refusing to continue."
 done
@@ -154,7 +156,7 @@ echo "Backup complete ($(wc -c <"$dump_file" | tr -d ' ') bytes)."
 if [ "$source_kind" = cluster ]; then
   echo
   echo "Deleting old k3d cluster. ./data and the SQL backup are preserved..."
-  k3d cluster delete "$CLUSTER_NAME"
+  delete_cluster
 fi
 
 # start.sh refuses to create a cluster while ./data/mariadb holds a database
